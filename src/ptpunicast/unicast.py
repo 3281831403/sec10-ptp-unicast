@@ -91,15 +91,20 @@ def build_request(clock_id, port, domain, sequence, interval, lease):
 
 
 def parse_request(blob):
-    """Strict decode of one request."""
+    """Strict decode of one request.
+
+    The parse stage only vets the wire envelope: exact length, magic, version,
+    message type, flags and the domain range.  The log interval is decoded
+    (byte minus the offset) but its window is judged by the interval stage.
+    """
     if not isinstance(blob, (bytes, bytearray)):
         raise ValueError(ERROR)
     raw = bytes(blob)
-    if len(raw) < PACKET_LEN or raw[:4] != MAGIC:
+    if len(raw) != PACKET_LEN or raw[:4] != MAGIC:
         raise ValueError(ERROR)
     version = raw[4]
     message = raw[5]
-    if version > VERSION:
+    if version != VERSION:
         raise ValueError(ERROR)
     if message != MESSAGE:
         raise ValueError(ERROR)
@@ -108,9 +113,6 @@ def parse_request(blob):
     domain = raw[6]
     if not 0 <= domain <= DOMAIN_MAX:
         raise ValueError(ERROR)
-    interval_byte = raw[22]
-    if not 0 <= interval_byte <= INTERVAL_MAX + INTERVAL_OFFSET:
-        raise ValueError(ERROR)
     return {
         "version": version,
         "message": message,
@@ -118,7 +120,7 @@ def parse_request(blob):
         "clock_id": raw[8:16],
         "port": int.from_bytes(raw[16:18], "big"),
         "sequence": int.from_bytes(raw[18:22], "big"),
-        "interval": interval_byte,
+        "interval": raw[22] - INTERVAL_OFFSET,
         "lease": int.from_bytes(raw[23:25], "big"),
     }
 
@@ -131,6 +133,7 @@ def grant_record(request, now):
         + bytes([request["domain"]])
         + identity
         + int(request["sequence"]).to_bytes(4, "big")
+        + bytes([int(request["interval"]) + INTERVAL_OFFSET])
         + int(request["lease"]).to_bytes(2, "big")
         + int(now).to_bytes(8, "big")
     )
@@ -176,7 +179,7 @@ def open_lease(state, blob, policy, now):
         return result
 
     result["stage"] = "identity"
-    if request["domain"] != policy["domain"] and request["domain"] != 0:
+    if request["domain"] != policy["domain"]:
         result["stages"] = STAGES[:2]
         result["reason"] = "bad_domain"
         return result
@@ -184,11 +187,11 @@ def open_lease(state, blob, policy, now):
         result["stages"] = STAGES[:2]
         result["reason"] = "bad_identity"
         return result
-    if request["port"] < 0:
+    if not 1 <= request["port"] <= 0xFFFF:
         result["stages"] = STAGES[:2]
         result["reason"] = "bad_identity"
         return result
-    identity = bytes(request["clock_id"]) + request["port"].to_bytes(2, "big")
+    identity = port_identity(request["clock_id"], request["port"])
     result["identity"] = identity
 
     result["stage"] = "interval"
@@ -197,15 +200,18 @@ def open_lease(state, blob, policy, now):
         result["stages"] = STAGES[:3]
         result["reason"] = "bad_interval"
         return result
+    if not policy["min_interval"] <= interval <= policy["max_interval"]:
+        result["stages"] = STAGES[:3]
+        result["reason"] = "bad_interval"
+        return result
 
     result["stage"] = "lease"
-    state["expiry"][identity] = now + max(1, request["lease"])
     last = state["last_sequence"].get(identity, 0)
-    if request["sequence"] < last:
+    if request["sequence"] <= last:
         result["stages"] = STAGES[:4]
         result["reason"] = "stale_sequence"
         return result
-    if not 1 <= request["lease"]:
+    if not LEASE_MIN <= request["lease"] <= policy["max_lease"]:
         result["stages"] = STAGES[:4]
         result["reason"] = "bad_lease"
         return result
